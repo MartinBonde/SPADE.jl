@@ -1,23 +1,23 @@
 """
     SolveOptions(; abstol = 1e-10, maxiters = 100, verbose = false,
-        time_limit_seconds = 600, memory_limit_bytes = 8_000_000_000,
+        time_limit_seconds = 600, memory_limit_bytes = typemax(Int),
         optimality_tolerance = 1e-7)
 
 `abstol` holds on the rows after scaling. In `solve_square`, a row whose largest term
 `|J[i, j] x[j]|` exceeds one is divided by that term.
-`maxiters` counts all trials across equation groups, rejected trials included.
+`maxiters` limits the trials of each equation group, rejected trials included.
 Time and memory limits are soft: the solver checks them between operations.
 Time covers conversion, compilation, and numerical work after entry. Memory is the
-resident memory of the process. At a local optimum of `minimize`, each scaled
-reduced gradient is at most `optimality_tolerance` times `max(1, |objective|)`, as
-CONOPT's `Tol_Optimality`.
+resident memory of the process; by default it is unlimited (`typemax(Int)`). At a local
+optimum of `minimize`, each scaled reduced gradient is at most `optimality_tolerance`
+times `max(1, |objective|)`, as CONOPT's `Tol_Optimality`.
 """
 Base.@kwdef struct SolveOptions
     abstol::Float64 = 1e-10
     maxiters::Int = 100
     verbose::Bool = false
     time_limit_seconds::Float64 = 600.0
-    memory_limit_bytes::Int = 8_000_000_000
+    memory_limit_bytes::Int = typemax(Int)
     optimality_tolerance::Float64 = 1e-7
 
     function SolveOptions(

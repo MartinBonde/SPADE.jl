@@ -3,7 +3,7 @@ Copyright (c) 2026 Martin Kirk Bonde. All rights reserved.
 These terms apply to each copy of the SPADE evaluation version that comes with them.
 
 Martin Kirk Bonde gives you permission, free of charge, to use the evaluation version
-to evaluate SPADE until 31 December 2026. You may not:
+to evaluate SPADE until 28 February 2027. You may not:
 
 - give, lend, sell, or publish the evaluation version, or a part of it;
 - reverse engineer, decompile, or disassemble the evaluation version, except as the

@@ -29,11 +29,7 @@ export SquareSystem,
 include("options.jl")
 include("types.jl")
 include("protocol.jl")
-include("failure_bundle.jl")
-include("moi_tape.jl")
-include("moi_transform.jl")
-include("moi_optimizer.jl")
-include("moi_wrapper.jl")
+include("moi.jl")
 
 """
 The command that starts the server; the client adds the path of the pipe. Without a

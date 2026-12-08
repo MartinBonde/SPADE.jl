@@ -1,6 +1,6 @@
 name = "SPADE"
 uuid = "c3e1a8d2-6f4b-4d7a-8e15-2a9b7c0d4e63"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Martin Kirk Bonde <martin@bonde.dk>"]
 
 [deps]
