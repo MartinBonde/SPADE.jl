@@ -6,7 +6,7 @@ inequality constraints and bounds.
 SPADE.jl is its Julia interface: use it through JuMP, or give it your own residual
 and Jacobian functions.
 
-This is an evaluation version, version 0.1.0. It works until the end of 2026.
+This is an evaluation version, version 0.1.1. It works until 28 February 2027.
 
 ## What SPADE is good at
 
@@ -45,7 +45,7 @@ In a Julia project:
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.0")
+Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.1")
 ```
 
 Or add these lines to the `Project.toml` of your project, and run
@@ -56,7 +56,7 @@ Or add these lines to the `Project.toml` of your project, and run
 SPADE = "c3e1a8d2-6f4b-4d7a-8e15-2a9b7c0d4e63"
 
 [sources]
-SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.0"}
+SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.1"}
 ```
 
 While Pkg prints `Building SPADE`, it downloads the compiled solver from GitHub.
@@ -139,9 +139,9 @@ variables behind it, the most important first.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `abstol` | `1e-10` | Largest allowed residual of a scaled row |
-| `maxiters` | `100` | Largest number of Newton trials, rejected trials included |
+| `maxiters` | `100` | Largest number of Newton trials per equation group, rejected trials included |
 | `time_limit_seconds` | `600` | Time limit |
-| `memory_limit_bytes` | `8_000_000_000` | Memory limit of the solver process |
+| `memory_limit_bytes` | `typemax(Int)` | Memory limit of the solver process (unlimited by default) |
 | `optimality_tolerance` | `1e-7` | Largest scaled reduced gradient at an optimum, relative to `max(1, abs(objective))` |
 | `verbose` | `false` | Print the progress of the solve |
 

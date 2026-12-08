@@ -194,6 +194,147 @@ function _transform_moi_model(model)
 end
 
 """
+Cached Hessian-of-the-Lagrangian vector product for MOI evaluators. Lazily initializes
+`:Hess` on the first call and reuses the evaluated sparse Hessian triplets while
+`(x, y)` or `(x, σ)` is unchanged, turning repeated CG and reduced-Hessian products at
+a point into sparse triplet matvecs. Falls back to `:HessVec` if `:Hess` is unavailable.
+"""
+mutable struct _MoiHessianProduct{RE, OE}
+    row_evaluator::RE
+    evaluator::OE
+    sign::Float64
+    work::Vector{Float64}
+    mode::Int
+    r_i::Vector{Int}
+    r_j::Vector{Int}
+    r_vals::Vector{Float64}
+    o_i::Vector{Int}
+    o_j::Vector{Int}
+    o_vals::Vector{Float64}
+    last_rx::Vector{Float64}
+    last_y::Vector{Float64}
+    r_valid::Bool
+    last_ox::Vector{Float64}
+    last_sigma::Float64
+    o_valid::Bool
+end
+
+function _MoiHessianProduct(
+    row_evaluator::RE,
+    evaluator::OE,
+    sign::Float64,
+    n::Int,
+) where {RE, OE}
+    _MoiHessianProduct{RE, OE}(
+        row_evaluator,
+        evaluator,
+        sign,
+        zeros(n),
+        0,
+        Int[],
+        Int[],
+        Float64[],
+        Int[],
+        Int[],
+        Float64[],
+        Float64[],
+        Float64[],
+        false,
+        Float64[],
+        NaN,
+        false,
+    )
+end
+
+function _init_moi_hessian!(hp::_MoiHessianProduct)
+    try
+        if :Hess in MOI.features_available(hp.row_evaluator) &&
+           :Hess in MOI.features_available(hp.evaluator)
+            MOI.initialize(hp.row_evaluator, [:Hess])
+            MOI.initialize(hp.evaluator, [:Grad, :Hess])
+            r_struct = MOI.hessian_lagrangian_structure(hp.row_evaluator)
+            o_struct = MOI.hessian_lagrangian_structure(hp.evaluator)
+            # Only cache the explicit sparse Hessian when it is genuinely sparse;
+            # dense Hessians (e.g. all-pairs objectives) are faster via :HessVec.
+            if length(r_struct) + length(o_struct) <= max(30 * length(hp.work), 50_000)
+                hp.r_i = Int[p[1] for p in r_struct]
+                hp.r_j = Int[p[2] for p in r_struct]
+                hp.r_vals = Vector{Float64}(undef, length(r_struct))
+                hp.o_i = Int[p[1] for p in o_struct]
+                hp.o_j = Int[p[2] for p in o_struct]
+                hp.o_vals = Vector{Float64}(undef, length(o_struct))
+                hp.mode = 1
+                return nothing
+            end
+        end
+    catch
+    end
+    MOI.initialize(hp.row_evaluator, [:HessVec])
+    MOI.initialize(hp.evaluator, [:Grad, :HessVec])
+    hp.mode = 2
+    nothing
+end
+
+function _accumulate_sym_triplets!(
+    h::AbstractVector{Float64},
+    v::AbstractVector{Float64},
+    rows::Vector{Int},
+    cols::Vector{Int},
+    vals::Vector{Float64},
+)
+    @inbounds for k in eachindex(vals)
+        i = rows[k]
+        j = cols[k]
+        val = vals[k]
+        h[i] += val * v[j]
+        i != j && (h[j] += val * v[i])
+    end
+    nothing
+end
+
+function (hp::_MoiHessianProduct)(h, x, σ, y, v)
+    hp.mode == 0 && _init_moi_hessian!(hp)
+    if hp.mode == 2
+        MOI.eval_hessian_lagrangian_product(hp.row_evaluator, h, x, v, 0.0, y)
+        MOI.eval_hessian_lagrangian_product(
+            hp.evaluator,
+            hp.work,
+            x,
+            v,
+            hp.sign * σ,
+            Float64[],
+        )
+        h .+= hp.work
+        return nothing
+    end
+    if !isempty(hp.r_vals) && (!hp.r_valid || hp.last_rx != x || hp.last_y != y)
+        hp.r_valid = false
+        MOI.eval_hessian_lagrangian(hp.row_evaluator, hp.r_vals, x, 0.0, y)
+        resize!(hp.last_rx, length(x))
+        copyto!(hp.last_rx, x)
+        resize!(hp.last_y, length(y))
+        copyto!(hp.last_y, y)
+        hp.r_valid = true
+    end
+    if σ != 0.0 &&
+       !isempty(hp.o_vals) &&
+       (!hp.o_valid || hp.last_ox != x || hp.last_sigma != σ)
+        hp.o_valid = false
+        MOI.eval_hessian_lagrangian(hp.evaluator, hp.o_vals, x, hp.sign * σ, Float64[])
+        resize!(hp.last_ox, length(x))
+        copyto!(hp.last_ox, x)
+        hp.last_sigma = σ
+        hp.o_valid = true
+    end
+    fill!(h, 0.0)
+    isempty(hp.r_vals) || _accumulate_sym_triplets!(h, v, hp.r_i, hp.r_j, hp.r_vals)
+    if σ != 0.0 && !isempty(hp.o_vals)
+        _accumulate_sym_triplets!(h, v, hp.o_i, hp.o_j, hp.o_vals)
+    end
+    nothing
+end
+
+"""
 Return the `OptimizationSystem` that minimizes `sign` times the objective of `model`.
 The tape evaluates the rows. For the Hessian products of the Lagrangian, MOI's
 evaluator takes the `equations` and `targets` of `rows`, and the objective has its
@@ -223,7 +364,6 @@ function _moi_optimization_system(
     end
     row_evaluator =
         MOI.Nonlinear.Evaluator(row_model, MOI.Nonlinear.SparseReverseMode(), physical)
-    MOI.initialize(row_evaluator, [:HessVec])
     F = MOI.get(model, MOI.ObjectiveFunctionType())
     nonlinear = MOI.Nonlinear.Model()
     foreach(attribute -> _register_moi_operator!(nonlinear, model, attribute), attributes)
@@ -236,8 +376,8 @@ function _moi_optimization_system(
     )
     evaluator =
         MOI.Nonlinear.Evaluator(nonlinear, MOI.Nonlinear.SparseReverseMode(), physical)
-    MOI.initialize(evaluator, [:Grad, :HessVec])
-    work = zeros(length(physical))
+    MOI.initialize(evaluator, [:Grad])
+    hessian_product! = _MoiHessianProduct(row_evaluator, evaluator, sign, length(physical))
     OptimizationSystem(
         residual!,
         jacobian!,
@@ -249,12 +389,7 @@ function _moi_optimization_system(
             nothing
         end;
         arguments...,
-        hessian_product! = function (h, x, σ, y, v)
-            MOI.eval_hessian_lagrangian_product(row_evaluator, h, x, v, 0.0, y)
-            MOI.eval_hessian_lagrangian_product(evaluator, work, x, v, sign * σ, Float64[])
-            h .+= work
-            nothing
-        end,
+        hessian_product! = hessian_product!,
     )
 end
 
