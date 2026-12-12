@@ -19,6 +19,73 @@ struct EquationSystem{RF, JF, EF, D, O}
     row_scale::Vector{Float64}
     domain::D
     objective::O
+    nonlinear_entries::BitVector
+    linear_objective::Bool
+end
+
+function EquationSystem(
+    residual!::RF,
+    jacobian!::JF,
+    evaluate_rows!::EF,
+    jac_prototype::SparseMatrixCSC{Float64, Int},
+    lower_bounds::Vector{Float64},
+    upper_bounds::Vector{Float64},
+    free_variables::Vector{Int},
+    active_rows::Vector{Int},
+    constant_rows::Vector{Int},
+    row_scale::Vector{Float64},
+    domain::D,
+    objective::O,
+) where {RF, JF, EF, D, O}
+    EquationSystem(
+        residual!,
+        jacobian!,
+        evaluate_rows!,
+        jac_prototype,
+        lower_bounds,
+        upper_bounds,
+        free_variables,
+        active_rows,
+        constant_rows,
+        row_scale,
+        domain,
+        objective,
+        BitVector(),
+        false,
+    )
+end
+
+function EquationSystem(
+    residual!::RF,
+    jacobian!::JF,
+    evaluate_rows!::EF,
+    jac_prototype::SparseMatrixCSC{Float64, Int},
+    lower_bounds::Vector{Float64},
+    upper_bounds::Vector{Float64},
+    free_variables::Vector{Int},
+    active_rows::Vector{Int},
+    constant_rows::Vector{Int},
+    row_scale::Vector{Float64},
+    domain::D,
+    objective::O,
+    nonlinear_entries::BitVector,
+) where {RF, JF, EF, D, O}
+    EquationSystem(
+        residual!,
+        jacobian!,
+        evaluate_rows!,
+        jac_prototype,
+        lower_bounds,
+        upper_bounds,
+        free_variables,
+        active_rows,
+        constant_rows,
+        row_scale,
+        domain,
+        objective,
+        nonlinear_entries,
+        false,
+    )
 end
 
 "The objective of an `OptimizationSystem`: its value, gradient, and Hessian product."
@@ -112,36 +179,77 @@ function _equation_system(
     row_scale = ones(size(jac_prototype, 1)),
     evaluate_rows! = nothing,
     domain = _unrestricted_domain,
+    nonlinear_entries = BitVector(),
+    linear_objective::Bool = false,
 )
     length(lower_bounds) == length(upper_bounds) ||
         throw(DimensionMismatch("lower and upper bounds have different lengths"))
-    all(lower_bounds .<= upper_bounds) ||
-        throw(ArgumentError("bounds must be ordered and cannot contain NaN"))
-    all(isfinite, lower_bounds[lower_bounds .== upper_bounds]) ||
-        throw(ArgumentError("fixed variable values must be finite"))
-    sort(free_variables) == findall(lower_bounds .< upper_bounds) ||
-        throw(ArgumentError("free_variables must list each nonfixed variable once"))
-    length(free_variables) == size(jac_prototype, 2) ||
+    n_phys = length(lower_bounds)
+    n_nonfixed = 0
+    @inbounds for i in 1:n_phys
+        lo_i = lower_bounds[i]
+        hi_i = upper_bounds[i]
+        lo_i <= hi_i ||
+            throw(ArgumentError("bounds must be ordered and cannot contain NaN"))
+        if lo_i == hi_i
+            isfinite(lo_i) || throw(ArgumentError("fixed variable values must be finite"))
+        else
+            n_nonfixed += 1
+        end
+    end
+    free_int = free_variables isa Vector{Int} ? free_variables : Int.(free_variables)
+    free_ok = length(free_int) == n_nonfixed
+    if free_ok
+        if issorted(free_int)
+            prev = 0
+            @inbounds for v in free_int
+                if v <= prev || v > n_phys || !(lower_bounds[v] < upper_bounds[v])
+                    free_ok = false
+                    break
+                end
+                prev = v
+            end
+        else
+            free_ok = sort(free_int) == findall(lower_bounds .< upper_bounds)
+        end
+    end
+    free_ok || throw(ArgumentError("free_variables must list each nonfixed variable once"))
+    length(free_int) == size(jac_prototype, 2) ||
         throw(DimensionMismatch("Jacobian columns must follow free_variables"))
     length(row_scale) == size(jac_prototype, 1) ||
         throw(DimensionMismatch("row_scale must contain one multiplier per original row"))
     all(s -> isfinite(s) && s > 0, row_scale) ||
         throw(ArgumentError("row multipliers must be finite and positive"))
-    pattern = SparseMatrixCSC{Float64, Int}(jac_prototype)
-    active = sort!(unique(rowvals(pattern)))
+    pattern =
+        jac_prototype isa SparseMatrixCSC{Float64, Int} ? jac_prototype :
+        SparseMatrixCSC{Float64, Int}(jac_prototype)
+    nl = nonlinear_entries isa BitVector ? nonlinear_entries : BitVector(nonlinear_entries)
+    isempty(nl) ||
+        length(nl) == nnz(pattern) ||
+        throw(DimensionMismatch("nonlinear_entries must match nnz(jac_prototype)"))
+    m_rows = size(pattern, 1)
+    has_row = falses(m_rows)
+    rv = rowvals(pattern)
+    @inbounds for p in 1:nnz(pattern)
+        has_row[rv[p]] = true
+    end
+    active = findall(has_row)
+    constant = length(active) == m_rows ? Int[] : findall(!, has_row)
     EquationSystem(
         residual!,
         jacobian!,
         evaluate_rows!,
         pattern,
-        Float64.(lower_bounds),
-        Float64.(upper_bounds),
-        Int.(free_variables),
+        lower_bounds isa Vector{Float64} ? lower_bounds : Float64.(lower_bounds),
+        upper_bounds isa Vector{Float64} ? upper_bounds : Float64.(upper_bounds),
+        free_int,
         active,
-        setdiff(axes(pattern, 1), active),
-        Float64.(row_scale),
+        constant,
+        row_scale isa Vector{Float64} ? row_scale : Float64.(row_scale),
         domain,
         objective,
+        nl,
+        linear_objective,
     )
 end
 

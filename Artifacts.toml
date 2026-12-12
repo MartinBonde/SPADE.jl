@@ -1,9 +1,9 @@
 [[spade]]
 arch = "x86_64"
-git-tree-sha1 = "4fb0b3aaef186ac61a1ca5849a8caf3e9ed40530"
+git-tree-sha1 = "b31ecf4704df5494f601a05c28e526efe6a23b52"
 lazy = true
 os = "windows"
 
     [[spade.download]]
-    sha256 = "fa2bbe922209d6d77dea5f28cc005b2e0f706612537b3d6d6b4711663fc4f1b4"
-    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.1/spade-0.1.1-windows-x86_64.tar.gz"
+    sha256 = "11790cddee5ef3fc7098e13908822b68e05deed539c828204a28e47d64f6625b"
+    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.2/spade-0.1.2-windows-x86_64.tar.gz"

@@ -6,7 +6,7 @@ inequality constraints and bounds.
 SPADE.jl is its Julia interface: use it through JuMP, or give it your own residual
 and Jacobian functions.
 
-This is an evaluation version, version 0.1.1. It works until 28 February 2027.
+This is an evaluation version, version 0.1.2. It works until 28 February 2027.
 
 ## What SPADE is good at
 
@@ -45,7 +45,7 @@ In a Julia project:
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.1")
+Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.2")
 ```
 
 Or add these lines to the `Project.toml` of your project, and run
@@ -56,7 +56,7 @@ Or add these lines to the `Project.toml` of your project, and run
 SPADE = "c3e1a8d2-6f4b-4d7a-8e15-2a9b7c0d4e63"
 
 [sources]
-SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.1"}
+SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.2"}
 ```
 
 While Pkg prints `Building SPADE`, it downloads the compiled solver from GitHub.
