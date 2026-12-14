@@ -41,8 +41,10 @@ const SERVER_COMMAND = Ref{Cmd}()
 "The command of the server in the artifact `spade`."
 function _artifact_server()
     hash = artifact_hash("spade", joinpath(dirname(@__DIR__), "Artifacts.toml"))
-    hash === nothing && error("The SPADE server runs only on 64-bit Windows.")
-    server = joinpath(artifact_path(hash), "bin", "spade-server.exe")
+    hash === nothing &&
+        error("The SPADE server runs only on 64-bit Windows and 64-bit Linux.")
+    exe = Sys.iswindows() ? "spade-server.exe" : "spade-server"
+    server = joinpath(artifact_path(hash), "bin", exe)
     isfile(server) ||
         error("The SPADE solver is not installed. Run `import Pkg; Pkg.build(\"SPADE\")`.")
     `$server`
@@ -85,7 +87,10 @@ end
 
 "Stop the server; the next solve starts a new one."
 function _stop_server()
-    kill(SERVER[].process)
+    server = SERVER[]
+    server === nothing && return nothing
+    close(server.connection.socket)
+    kill(server.process)
     SERVER[] = nothing
 end
 

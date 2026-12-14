@@ -6,7 +6,7 @@ inequality constraints and bounds.
 SPADE.jl is its Julia interface: use it through JuMP, or give it your own residual
 and Jacobian functions.
 
-This is an evaluation version, version 0.1.3. It works until 28 February 2027.
+This is an evaluation version, version 0.1.4. It works until 28 February 2027.
 
 ## What SPADE is good at
 
@@ -30,14 +30,14 @@ SPADE finds a local solution. It does not handle integer variables.
 
 ## Requirements
 
-- 64-bit Windows.
+- 64-bit Windows or 64-bit Linux (glibc 2.28 or newer).
 - A CPU with AVX2: most Intel Core CPUs since 2013 and AMD CPUs since 2015, but not
   all Pentium and Celeron CPUs.
 - Julia 1.11 or later.
 - About 105 MB to download and 375 MB of disk space for the compiled solver.
 
-A Linux version, and versions for other CPU types, can be made available on request.
-To ask for one, write to martin@bonde.dk.
+Versions for macOS or other CPU types can be made available on request. To ask for
+one, write to martin@bonde.dk.
 
 ## Install
 
@@ -45,7 +45,7 @@ In a Julia project:
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.3")
+Pkg.add(url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.4")
 ```
 
 Or add these lines to the `Project.toml` of your project, and run
@@ -56,7 +56,7 @@ Or add these lines to the `Project.toml` of your project, and run
 SPADE = "c3e1a8d2-6f4b-4d7a-8e15-2a9b7c0d4e63"
 
 [sources]
-SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.3"}
+SPADE = {url = "https://github.com/MartinBonde/SPADE.jl", rev = "v0.1.4"}
 ```
 
 While Pkg prints `Building SPADE`, it downloads the compiled solver from GitHub.

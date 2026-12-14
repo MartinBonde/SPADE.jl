@@ -55,8 +55,10 @@ function MOI.get(opt::Optimizer, ::MOI.RawStatusString)
     opt.result === nothing ? "not called" :
     "$(opt.result.termination): $(opt.result.message)"
 end
+const _SOLVER_VERSION = string(pkgversion(@__MODULE__))
+
 MOI.get(::Optimizer, ::MOI.SolverName) = "SPADE"
-MOI.get(::Optimizer, ::MOI.SolverVersion) = "0.1.0"
+MOI.get(::Optimizer, ::MOI.SolverVersion) = _SOLVER_VERSION
 
 function MOI.get(opt::Optimizer, attribute::MOI.VariablePrimal, variable::MOI.VariableIndex)
     MOI.check_result_index_bounds(opt, attribute)
