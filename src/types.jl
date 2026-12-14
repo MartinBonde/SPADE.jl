@@ -36,39 +36,7 @@ function EquationSystem(
     row_scale::Vector{Float64},
     domain::D,
     objective::O,
-) where {RF, JF, EF, D, O}
-    EquationSystem(
-        residual!,
-        jacobian!,
-        evaluate_rows!,
-        jac_prototype,
-        lower_bounds,
-        upper_bounds,
-        free_variables,
-        active_rows,
-        constant_rows,
-        row_scale,
-        domain,
-        objective,
-        BitVector(),
-        false,
-    )
-end
-
-function EquationSystem(
-    residual!::RF,
-    jacobian!::JF,
-    evaluate_rows!::EF,
-    jac_prototype::SparseMatrixCSC{Float64, Int},
-    lower_bounds::Vector{Float64},
-    upper_bounds::Vector{Float64},
-    free_variables::Vector{Int},
-    active_rows::Vector{Int},
-    constant_rows::Vector{Int},
-    row_scale::Vector{Float64},
-    domain::D,
-    objective::O,
-    nonlinear_entries::BitVector,
+    nonlinear_entries::BitVector = BitVector(),
 ) where {RF, JF, EF, D, O}
     EquationSystem(
         residual!,
@@ -85,6 +53,31 @@ function EquationSystem(
         objective,
         nonlinear_entries,
         false,
+    )
+end
+
+"Shallow copy of `system` overriding `lower_bounds`, `upper_bounds`, or `row_scale`."
+function _with_system(
+    system::EquationSystem;
+    lower_bounds::Vector{Float64} = system.lower_bounds,
+    upper_bounds::Vector{Float64} = system.upper_bounds,
+    row_scale::Vector{Float64} = system.row_scale,
+)
+    EquationSystem(
+        system.residual!,
+        system.jacobian!,
+        system.evaluate_rows!,
+        system.jac_prototype,
+        lower_bounds,
+        upper_bounds,
+        system.free_variables,
+        system.active_rows,
+        system.constant_rows,
+        row_scale,
+        system.domain,
+        system.objective,
+        system.nonlinear_entries,
+        system.linear_objective,
     )
 end
 
