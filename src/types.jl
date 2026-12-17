@@ -88,6 +88,21 @@ struct Objective{VF, GF, HF}
     hessian_product!::HF
 end
 
+"Optional direct extraction of lower-triangular sparse Hessian triplets `(rows, cols, vals)` on `free` restricted to `in_F`."
+function _sparse_hessian_triplets(
+    hp,
+    x,
+    σ,
+    y,
+    free::Vector{Int},
+    in_F::BitVector,
+    forbidden_phys::Union{Nothing, BitVector} = nothing,
+)
+    nothing
+end
+
+_has_direct_hessian_structure(hp) = false
+
 const SquareSystem{RF, JF, EF, D} = EquationSystem{RF, JF, EF, D, Nothing}
 const OptimizationSystem{RF, JF, EF, D, O <: Objective} = EquationSystem{RF, JF, EF, D, O}
 

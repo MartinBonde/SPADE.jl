@@ -46,12 +46,25 @@ _send(io, name::Symbol) = _send(io, String(name))
 function _send(io, names::Vector{Symbol})
     (write(io, length(names)); foreach(n -> _send(io, n), names))
 end
+function _send(io, bits::BitVector)
+    n = length(bits)
+    write(io, n)
+    nchunks = cld(n, 64)
+    nchunks > 0 && @views write(io, bits.chunks[1:nchunks])
+end
 
 _receive(io, T::Type{<:Union{Bool, Int, Float64}}) = read(io, T)
 _receive(io, ::Type{Vector{T}}) where {T} = read!(io, Vector{T}(undef, read(io, Int)))
 _receive(io, ::Type{String}) = String(read(io, read(io, Int)))
 _receive(io, ::Type{Symbol}) = Symbol(_receive(io, String))
 _receive(io, ::Type{Vector{Symbol}}) = [_receive(io, Symbol) for _ in 1:read(io, Int)]
+function _receive(io, ::Type{BitVector})
+    n = read(io, Int)
+    bits = BitVector(undef, n)
+    nchunks = cld(n, 64)
+    nchunks > 0 && read!(io, view(bits.chunks, 1:nchunks))
+    bits
+end
 
 _send_optional(io, ::Nothing) = write(io, false)
 _send_optional(io, value) = (write(io, true); _send(io, value))

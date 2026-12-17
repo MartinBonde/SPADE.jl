@@ -30,6 +30,7 @@ struct _RowTape
     children::Vector{Int}
     column_starts::Vector{Int}
     columns::Vector{Int}
+    nonlinear::BitVector
     forward::Vector{Float64}
     partials::Vector{Float64}
     reverse::Vector{Float64}
@@ -43,7 +44,15 @@ Return the tape of `expression`, where MOI parsed row `i` from node `starts[i]`.
 Variable `j` of `physical` becomes column `j`; a fixed variable, with
 `lower[j] == upper[j]`, becomes its value. The tape takes the arrays of `expression`.
 """
-function _RowTape(operators, expression, starts, physical, lower, upper)
+function _RowTape(
+    operators,
+    expression,
+    starts,
+    physical,
+    lower,
+    upper,
+    compute_nonlinear::Bool = true,
+)
     positions = Dict(variable => j for (j, variable) in pairs(physical))
     values = expression.values
     nodes = map!(expression.nodes, expression.nodes) do node
@@ -74,6 +83,20 @@ function _RowTape(operators, expression, starts, physical, lower, upper)
     ]
     longest = maximum(diff(row_starts); init = 0)
     widest = maximum(child_counts; init = 0)
+    nonlinear =
+        compute_nonlinear ?
+        _tape_nonlinear(
+            operators,
+            nodes,
+            values,
+            row_starts,
+            child_starts,
+            children,
+            column_starts,
+            columns,
+            length(physical),
+            longest,
+        ) : BitVector()
     _RowTape(
         operators,
         nodes,
@@ -83,6 +106,7 @@ function _RowTape(operators, expression, starts, physical, lower, upper)
         children,
         column_starts,
         columns,
+        nonlinear,
         zeros(longest),
         zeros(longest),
         zeros(longest),
@@ -90,6 +114,124 @@ function _RowTape(operators, expression, starts, physical, lower, upper)
         zeros(widest),
         zeros(widest),
     )
+end
+
+"""
+Mark each entry in `columns` as nonlinear (`true`) unless every occurrence of that
+variable in its row lies strictly along an affine path of unary/binary `±`,
+multiplication by variable-free subtrees, division by a variable-free denominator,
+or `^1`.
+"""
+function _tape_nonlinear(
+    operators,
+    nodes,
+    values,
+    row_starts,
+    child_starts,
+    children,
+    column_starts,
+    columns,
+    n_phys::Int,
+    longest::Int,
+)
+    nonlinear = falses(length(columns))
+    (isempty(columns) || longest == 0) && return nonlinear
+    has_var = falses(longest)
+    affine_path = falses(longest)
+    nl_row_mark = zeros(Int, n_phys)
+    u_ops = operators.univariate_operators
+    n_uops = length(u_ops)
+    @inbounds for r in 1:(length(row_starts) - 1)
+        s1 = row_starts[r]
+        s2 = row_starts[r + 1] - 1
+        s1 > s2 && continue
+        offset = s1 - 1
+        for k in s2:-1:s1
+            node = nodes[k]
+            loc = k - offset
+            if node.type == _NODE_VARIABLE
+                has_var[loc] = true
+            elseif node.type == _NODE_VALUE
+                has_var[loc] = false
+            else
+                hv = false
+                for c_idx in child_starts[k]:(child_starts[k + 1] - 1)
+                    if has_var[children[c_idx] - offset]
+                        hv = true
+                        break
+                    end
+                end
+                has_var[loc] = hv
+            end
+        end
+        affine_path[1] = true
+        for k in s1:s2
+            loc = k - offset
+            c1 = child_starts[k]
+            c2 = child_starts[k + 1] - 1
+            c1 > c2 && continue
+            if !affine_path[loc] || !has_var[loc]
+                ap = affine_path[loc]
+                for c_idx in c1:c2
+                    affine_path[children[c_idx] - offset] = ap
+                end
+                continue
+            end
+            node = nodes[k]
+            if node.type == _NODE_CALL_UNIVARIATE
+                op_id = node.index
+                is_lin =
+                    1 <= op_id <= n_uops && (u_ops[op_id] === :+ || u_ops[op_id] === :-)
+                affine_path[children[c1] - offset] = is_lin
+            elseif node.type == _NODE_CALL_MULTIVARIATE
+                id = node.index
+                if id == 1 || id == 2
+                    for c_idx in c1:c2
+                        affine_path[children[c_idx] - offset] = true
+                    end
+                elseif id == 3
+                    var_children = 0
+                    for c_idx in c1:c2
+                        has_var[children[c_idx] - offset] && (var_children += 1)
+                    end
+                    is_lin = var_children <= 1
+                    for c_idx in c1:c2
+                        affine_path[children[c_idx] - offset] = is_lin
+                    end
+                elseif id == 4 && c2 == c1 + 1
+                    c_base = children[c1]
+                    c_exp = children[c2]
+                    exp_node = nodes[c_exp]
+                    is_pow1 = exp_node.type == _NODE_VALUE && values[exp_node.index] == 1.0
+                    affine_path[c_base - offset] = is_pow1
+                    affine_path[c_exp - offset] = false
+                elseif id == 5 && c2 == c1 + 1
+                    c_num = children[c1]
+                    c_den = children[c2]
+                    affine_path[c_num - offset] = !has_var[c_den - offset]
+                    affine_path[c_den - offset] = false
+                else
+                    for c_idx in c1:c2
+                        affine_path[children[c_idx] - offset] = false
+                    end
+                end
+            else
+                for c_idx in c1:c2
+                    affine_path[children[c_idx] - offset] = false
+                end
+            end
+        end
+        for k in s1:s2
+            node = nodes[k]
+            if node.type == _NODE_VARIABLE && !affine_path[k - offset]
+                nl_row_mark[node.index] = r
+            end
+        end
+        for col_k in column_starts[r]:(column_starts[r + 1] - 1)
+            nonlinear[col_k] = (nl_row_mark[columns[col_k]] == r)
+        end
+    end
+    nonlinear
 end
 
 "Append the sorted variables of `row` to `columns`, and return the next start."

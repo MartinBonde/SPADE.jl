@@ -75,6 +75,34 @@ function _moi_objective(f::Union{MOI.VariableIndex, _MOI_FUNCTIONS})
 end
 _moi_objective(f) = throw(MOI.UnsupportedAttribute(MOI.ObjectiveFunction{typeof(f)}()))
 
+_is_var_free_moi(::Real) = true
+_is_var_free_moi(::MOI.VariableIndex) = false
+_is_var_free_moi(f::MOI.ScalarNonlinearFunction) = all(_is_var_free_moi, f.args)
+
+_is_affine_moi_expr(::Union{Real, MOI.VariableIndex}) = true
+function _is_affine_moi_expr(f::MOI.ScalarNonlinearFunction)
+    _is_var_free_moi(f) && return true
+    (f.head === :+ || f.head === :-) && return all(_is_affine_moi_expr, f.args)
+    if f.head === :*
+        var_arg = nothing
+        for arg in f.args
+            if !_is_var_free_moi(arg)
+                var_arg === nothing || return false
+                var_arg = arg
+            end
+        end
+        return var_arg === nothing || _is_affine_moi_expr(var_arg)
+    end
+    if f.head === :/ && length(f.args) == 2
+        return _is_var_free_moi(f.args[2]) && _is_affine_moi_expr(f.args[1])
+    end
+    if f.head === :^ && length(f.args) == 2 && f.args[2] isa Real
+        f.args[2] == 0 && return true
+        f.args[2] == 1 && return _is_affine_moi_expr(f.args[1])
+    end
+    false
+end
+
 function _transform_moi_model(model)
     attributes = MOI.get(model, MOI.ListOfModelAttributesSet())
     foreach(_check_moi_model_attribute, attributes)
@@ -124,7 +152,15 @@ function _transform_moi_model(model)
     slack_positions = length(variables) .+ eachindex(rows.slacks)
     start[slack_positions] .= 0.0
 
-    tape = _RowTape(nonlinear.operators, rows.tape, rows.starts, physical, lower, upper)
+    tape = _RowTape(
+        nonlinear.operators,
+        rows.tape,
+        rows.starts,
+        physical,
+        lower,
+        upper,
+        sense != MOI.FEASIBILITY_SENSE,
+    )
     free_positions = zeros(Int, length(physical))
     free_positions[free] = eachindex(free)
     # The tape holds the sorted columns of each row, which is the transpose of the
@@ -141,6 +177,8 @@ function _transform_moi_model(model)
         ),
     )
     positions = invperm(nonzeros(order))
+    nonlinear_entries =
+        isempty(tape.nonlinear) ? BitVector() : tape.nonlinear[nonzeros(order)]
     residual! = function (output, x)
         _evaluate_tape!(output, nothing, tape, x, eachindex(targets), targets, positions)
         nothing
@@ -166,6 +204,7 @@ function _transform_moi_model(model)
         upper_bounds = upper,
         free_variables = free,
         evaluate_rows! = evaluate_rows!,
+        nonlinear_entries = nonlinear_entries,
     )
     sign = sense == MOI.MAX_SENSE ? -1.0 : 1.0
     system =
@@ -292,21 +331,7 @@ function _accumulate_sym_triplets!(
     nothing
 end
 
-function (hp::_MoiHessianProduct)(h, x, σ, y, v)
-    hp.mode == 0 && _init_moi_hessian!(hp)
-    if hp.mode == 2
-        MOI.eval_hessian_lagrangian_product(hp.row_evaluator, h, x, v, 0.0, y)
-        MOI.eval_hessian_lagrangian_product(
-            hp.evaluator,
-            hp.work,
-            x,
-            v,
-            hp.sign * σ,
-            Float64[],
-        )
-        h .+= hp.work
-        return nothing
-    end
+function _eval_moi_hessian_values!(hp::_MoiHessianProduct, x, σ, y)
     if !isempty(hp.r_vals) && (!hp.r_valid || hp.last_rx != x || hp.last_y != y)
         hp.r_valid = false
         MOI.eval_hessian_lagrangian(hp.row_evaluator, hp.r_vals, x, 0.0, y)
@@ -326,12 +351,99 @@ function (hp::_MoiHessianProduct)(h, x, σ, y, v)
         hp.last_sigma = σ
         hp.o_valid = true
     end
+    nothing
+end
+
+function (hp::_MoiHessianProduct)(h, x, σ, y, v)
+    if hp.mode == 3
+        fill!(h, 0.0)
+        return nothing
+    end
+    hp.mode == 0 && _init_moi_hessian!(hp)
+    if hp.mode == 2
+        MOI.eval_hessian_lagrangian_product(hp.row_evaluator, h, x, v, 0.0, y)
+        MOI.eval_hessian_lagrangian_product(
+            hp.evaluator,
+            hp.work,
+            x,
+            v,
+            hp.sign * σ,
+            Float64[],
+        )
+        h .+= hp.work
+        return nothing
+    end
+    _eval_moi_hessian_values!(hp, x, σ, y)
     fill!(h, 0.0)
     isempty(hp.r_vals) || _accumulate_sym_triplets!(h, v, hp.r_i, hp.r_j, hp.r_vals)
     if σ != 0.0 && !isempty(hp.o_vals)
         _accumulate_sym_triplets!(h, v, hp.o_i, hp.o_j, hp.o_vals)
     end
     nothing
+end
+
+_has_direct_hessian_structure(::_MoiHessianProduct) = true
+
+function _sparse_hessian_triplets(
+    hp::_MoiHessianProduct,
+    x,
+    σ,
+    y,
+    free::Vector{Int},
+    in_F::BitVector,
+    forbidden_phys::Union{Nothing, BitVector} = nothing,
+)
+    hp.mode == 3 && return nothing
+    hp.mode == 0 && _init_moi_hessian!(hp)
+    hp.mode == 1 || return nothing
+    try
+        _eval_moi_hessian_values!(hp, x, σ, y)
+    catch err
+        err isa DomainError || rethrow()
+        return nothing
+    end
+    phys_to_free = zeros(Int, length(hp.work))
+    @inbounds for k in eachindex(free)
+        in_F[k] && (phys_to_free[free[k]] = k)
+    end
+    out_r = Int[]
+    out_c = Int[]
+    out_v = Float64[]
+    @inbounds for k in eachindex(hp.r_vals)
+        val = hp.r_vals[k]
+        isfinite(val) || return nothing
+        val == 0.0 && continue
+        i1 = hp.r_i[k]
+        i2 = hp.r_j[k]
+        if forbidden_phys !== nothing && (forbidden_phys[i1] || forbidden_phys[i2])
+            return nothing
+        end
+        jf1 = phys_to_free[i1]
+        jf2 = phys_to_free[i2]
+        (jf1 > 0 && jf2 > 0) || continue
+        push!(out_r, max(jf1, jf2))
+        push!(out_c, min(jf1, jf2))
+        push!(out_v, val)
+    end
+    if σ != 0.0
+        @inbounds for k in eachindex(hp.o_vals)
+            val = hp.o_vals[k]
+            isfinite(val) || return nothing
+            val == 0.0 && continue
+            i1 = hp.o_i[k]
+            i2 = hp.o_j[k]
+            if forbidden_phys !== nothing && (forbidden_phys[i1] || forbidden_phys[i2])
+                return nothing
+            end
+            jf1 = phys_to_free[i1]
+            jf2 = phys_to_free[i2]
+            (jf1 > 0 && jf2 > 0) || continue
+            push!(out_r, max(jf1, jf2))
+            push!(out_c, min(jf1, jf2))
+            push!(out_v, val)
+        end
+    end
+    out_r, out_c, out_v
 end
 
 """
@@ -353,31 +465,35 @@ function _moi_optimization_system(
     rows,
     arguments,
 )
-    row_model = MOI.Nonlinear.Model()
-    foreach(attribute -> _register_moi_operator!(row_model, model, attribute), attributes)
-    foreach(rows.equations, rows.targets) do expression, target
-        MOI.Nonlinear.add_constraint(
-            row_model,
-            _substitute_fixed(expression, fixed),
-            MOI.EqualTo(target),
-        )
-    end
-    row_evaluator =
-        MOI.Nonlinear.Evaluator(row_model, MOI.Nonlinear.SparseReverseMode(), physical)
     F = MOI.get(model, MOI.ObjectiveFunctionType())
+    obj_expr =
+        _substitute_fixed(_moi_objective(MOI.get(model, MOI.ObjectiveFunction{F}())), fixed)
+    linear_obj = _is_affine_moi_expr(obj_expr)
     nonlinear = MOI.Nonlinear.Model()
     foreach(attribute -> _register_moi_operator!(nonlinear, model, attribute), attributes)
-    MOI.Nonlinear.set_objective(
-        nonlinear,
-        _substitute_fixed(
-            _moi_objective(MOI.get(model, MOI.ObjectiveFunction{F}())),
-            fixed,
-        ),
-    )
+    MOI.Nonlinear.set_objective(nonlinear, obj_expr)
     evaluator =
         MOI.Nonlinear.Evaluator(nonlinear, MOI.Nonlinear.SparseReverseMode(), physical)
     MOI.initialize(evaluator, [:Grad])
+    pure_lp = linear_obj && !any(arguments.nonlinear_entries)
+    row_model = MOI.Nonlinear.Model()
+    if !pure_lp
+        foreach(
+            attribute -> _register_moi_operator!(row_model, model, attribute),
+            attributes,
+        )
+        foreach(rows.equations, rows.targets) do expression, target
+            MOI.Nonlinear.add_constraint(
+                row_model,
+                _substitute_fixed(expression, fixed),
+                MOI.EqualTo(target),
+            )
+        end
+    end
+    row_evaluator =
+        MOI.Nonlinear.Evaluator(row_model, MOI.Nonlinear.SparseReverseMode(), physical)
     hessian_product! = _MoiHessianProduct(row_evaluator, evaluator, sign, length(physical))
+    pure_lp && (hessian_product!.mode = 3)
     OptimizationSystem(
         residual!,
         jacobian!,
@@ -390,6 +506,7 @@ function _moi_optimization_system(
         end;
         arguments...,
         hessian_product! = hessian_product!,
+        linear_objective = linear_obj,
     )
 end
 
