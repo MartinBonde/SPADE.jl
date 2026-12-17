@@ -1,19 +1,19 @@
 [[spade]]
 arch = "x86_64"
-git-tree-sha1 = "3742ccecbcbf2787794967778967dde756f8ac4f"
+git-tree-sha1 = "4d47eccd79ab802f5ed0f4ddd29a5490484ee88e"
 lazy = true
 os = "windows"
 
     [[spade.download]]
-    sha256 = "06c40c9851b53b09791035dc33123efd6c9c36786744b6735d568f154068255d"
-    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.4/spade-0.1.4-windows-x86_64.tar.gz"
+    sha256 = "f80a0c0a2fe4a9efcd84efc47e1c226105fd304813200c7c11f2db14c7fee997"
+    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.5/spade-0.1.5-windows-x86_64.tar.gz"
 [[spade]]
 arch = "x86_64"
-git-tree-sha1 = "9aaa649752c9a13fc02fbfa7bf5237e4e9315ab9"
+git-tree-sha1 = "43ebefb433c2c4fa632d1c3d06c8719a9649177b"
 lazy = true
 libc = "glibc"
 os = "linux"
 
     [[spade.download]]
-    sha256 = "846b8b65fdd2b2b2d6bd5d29f988a7b99500f4d226fbf30c77a7c6582016dc11"
-    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.4/spade-0.1.4-linux-x86_64.tar.gz"
+    sha256 = "1845713c183513dd8d791d2e1a16b329e6c6b43152ca8740134db02189fe11a0"
+    url = "https://github.com/MartinBonde/SPADE.jl/releases/download/v0.1.5/spade-0.1.5-linux-x86_64.tar.gz"
