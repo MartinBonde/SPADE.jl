@@ -21,6 +21,26 @@ of each node in argument order, from `child_starts`, and `columns` the sorted
 variables of each row, from `column_starts`. The other vectors hold the work of
 one row.
 """
+struct _TapeWork
+    forward::Vector{Float64}
+    partials::Vector{Float64}
+    reverse::Vector{Float64}
+    row_grad::Vector{Float64}
+    arguments::Vector{Float64}
+    argument_gradient::Vector{Float64}
+end
+
+function _TapeWork(longest::Int, widest::Int, max_row_cols::Int)
+    _TapeWork(
+        Vector{Float64}(undef, longest),
+        Vector{Float64}(undef, longest),
+        Vector{Float64}(undef, longest),
+        Vector{Float64}(undef, max_row_cols),
+        Vector{Float64}(undef, widest),
+        Vector{Float64}(undef, widest),
+    )
+end
+
 struct _RowTape
     operators::MOI.Nonlinear.OperatorRegistry
     nodes::Vector{_Node}
@@ -31,12 +51,10 @@ struct _RowTape
     column_starts::Vector{Int}
     columns::Vector{Int}
     nonlinear::BitVector
-    forward::Vector{Float64}
-    partials::Vector{Float64}
-    reverse::Vector{Float64}
-    gradient::Vector{Float64}
-    arguments::Vector{Float64}
-    argument_gradient::Vector{Float64}
+    longest::Int
+    widest::Int
+    max_row_cols::Int
+    work::_TapeWork
 end
 
 """
@@ -53,36 +71,92 @@ function _RowTape(
     upper,
     compute_nonlinear::Bool = true,
 )
-    positions = Dict(variable => j for (j, variable) in pairs(physical))
+    n_phys = length(physical)
+    max_vi = 0
+    @inbounds for v in physical
+        v.value > max_vi && (max_vi = v.value)
+    end
+    nodes = expression.nodes
     values = expression.values
-    nodes = map!(expression.nodes, expression.nodes) do node
-        node.type == _NODE_MOI_VARIABLE || return node
-        j = positions[MOI.VariableIndex(node.index)]
-        lower[j] == upper[j] || return _Node(_NODE_VARIABLE, j, node.parent)
-        push!(values, lower[j])
-        _Node(_NODE_VALUE, length(values), node.parent)
+    if max_vi > 0 && max_vi <= 2 * n_phys + 1024
+        pos_arr = zeros(Int, max_vi)
+        @inbounds for j in 1:n_phys
+            pos_arr[physical[j].value] = j
+        end
+        @inbounds for k in eachindex(nodes)
+            node = nodes[k]
+            node.type == _NODE_MOI_VARIABLE || continue
+            j = pos_arr[node.index]
+            if lower[j] == upper[j]
+                push!(values, lower[j])
+                nodes[k] = _Node(_NODE_VALUE, length(values), node.parent)
+            else
+                nodes[k] = _Node(_NODE_VARIABLE, j, node.parent)
+            end
+        end
+    else
+        positions = Dict(variable => j for (j, variable) in pairs(physical))
+        @inbounds for k in eachindex(nodes)
+            node = nodes[k]
+            node.type == _NODE_MOI_VARIABLE || continue
+            j = positions[MOI.VariableIndex(node.index)]
+            if lower[j] == upper[j]
+                push!(values, lower[j])
+                nodes[k] = _Node(_NODE_VALUE, length(values), node.parent)
+            else
+                nodes[k] = _Node(_NODE_VARIABLE, j, node.parent)
+            end
+        end
     end
-    row_starts = [starts; length(nodes) + 1]
-    child_counts = zeros(Int, length(nodes))
-    foreach(node -> node.parent > 0 && (child_counts[node.parent] += 1), nodes)
-    child_starts = cumsum([1; child_counts])
-    children = zeros(Int, length(nodes) - length(starts))
-    next = child_starts[1:(end - 1)]
-    foreach(pairs(nodes)) do (k, node)
-        node.parent > 0 || return
-        children[next[node.parent]] = k
-        next[node.parent] += 1
+    n_rows = length(starts)
+    n_nodes = length(nodes)
+    row_starts = Vector{Int}(undef, n_rows + 1)
+    @inbounds for i in 1:n_rows
+        row_starts[i] = starts[i]
     end
-    columns, seen = Int[], zeros(Int, length(physical))
-    column_starts = [
-        1
-        [
-            _append_columns!(columns, seen, nodes, row_starts, row) for
-            row in eachindex(starts)
-        ]
-    ]
-    longest = maximum(diff(row_starts); init = 0)
-    widest = maximum(child_counts; init = 0)
+    row_starts[n_rows + 1] = n_nodes + 1
+    child_counts = zeros(Int, n_nodes)
+    widest = 0
+    @inbounds for k in 1:n_nodes
+        p = nodes[k].parent
+        if p > 0
+            c = child_counts[p] + 1
+            child_counts[p] = c
+            c > widest && (widest = c)
+        end
+    end
+    child_starts = Vector{Int}(undef, n_nodes + 1)
+    child_starts[1] = 1
+    @inbounds for k in 1:n_nodes
+        child_starts[k + 1] = child_starts[k] + child_counts[k]
+    end
+    children = Vector{Int}(undef, n_nodes - n_rows)
+    next = Vector{Int}(undef, n_nodes)
+    @inbounds for k in 1:n_nodes
+        next[k] = child_starts[k]
+    end
+    @inbounds for k in 1:n_nodes
+        p = nodes[k].parent
+        p > 0 || continue
+        dst = next[p]
+        children[dst] = k
+        next[p] = dst + 1
+    end
+    columns = Int[]
+    sizehint!(columns, max(n_rows, n_nodes ÷ 2))
+    seen = zeros(Int, n_phys)
+    column_starts = Vector{Int}(undef, n_rows + 1)
+    column_starts[1] = 1
+    longest = 0
+    max_row_cols = 0
+    @inbounds for row in 1:n_rows
+        len = row_starts[row + 1] - row_starts[row]
+        len > longest && (longest = len)
+        c_end = _append_columns!(columns, seen, nodes, row_starts, row)
+        column_starts[row + 1] = c_end
+        nc = c_end - column_starts[row]
+        nc > max_row_cols && (max_row_cols = nc)
+    end
     nonlinear =
         compute_nonlinear ?
         _tape_nonlinear(
@@ -94,7 +168,7 @@ function _RowTape(
             children,
             column_starts,
             columns,
-            length(physical),
+            n_phys,
             longest,
         ) : BitVector()
     _RowTape(
@@ -107,12 +181,10 @@ function _RowTape(
         column_starts,
         columns,
         nonlinear,
-        zeros(longest),
-        zeros(longest),
-        zeros(longest),
-        zeros(length(physical)),
-        zeros(widest),
-        zeros(widest),
+        longest,
+        widest,
+        max_row_cols,
+        _TapeWork(longest, widest, max_row_cols),
     )
 end
 
@@ -236,14 +308,62 @@ end
 
 "Append the sorted variables of `row` to `columns`, and return the next start."
 function _append_columns!(columns, seen, nodes, row_starts, row)
-    first = length(columns) + 1
-    for node in view(nodes, row_starts[row]:(row_starts[row + 1] - 1))
-        node.type == _NODE_VARIABLE && seen[node.index] != row || continue
-        seen[node.index] = row
-        push!(columns, node.index)
+    first_idx = length(columns) + 1
+    @inbounds for k in row_starts[row]:(row_starts[row + 1] - 1)
+        node = nodes[k]
+        if node.type == _NODE_VARIABLE && seen[node.index] != row
+            seen[node.index] = row
+            push!(columns, node.index)
+        end
     end
-    sort!(view(columns, first:length(columns)))
-    length(columns) + 1
+    last_idx = length(columns)
+    count = last_idx - first_idx + 1
+    if count > 1
+        if count <= 16
+            @inbounds for i in (first_idx + 1):last_idx
+                v = columns[i]
+                j = i - 1
+                while j >= first_idx && columns[j] > v
+                    columns[j + 1] = columns[j]
+                    j -= 1
+                end
+                columns[j + 1] = v
+            end
+        else
+            sort!(view(columns, first_idx:last_idx))
+        end
+    end
+    last_idx + 1
+end
+
+function _evaluate_tape_range!(
+    residual,
+    jacobian,
+    tape::_RowTape,
+    work::_TapeWork,
+    x,
+    rows,
+    i1::Int,
+    i2::Int,
+    targets,
+    positions,
+)
+    need_deriv = jacobian !== nothing
+    current = 0
+    try
+        @inbounds for idx in i1:i2
+            row = rows[idx]
+            current = row
+            value =
+                need_deriv ? _forward!(tape, work, x, row) :
+                _forward_value!(tape, work, x, row)
+            _store_value!(residual, row, value - targets[row])
+            need_deriv && _store_gradient!(jacobian, tape, work, row, positions)
+        end
+    catch err
+        err isa DomainError || rethrow()
+        throw(DomainError(err.val, "Row $current: $(err.msg)"))
+    end
 end
 
 """
@@ -252,37 +372,253 @@ Evaluate `rows` of `tape` at `x`. Write each value minus its target to
 columns of the tape is `nonzeros(jacobian)[positions[k]]`. `nothing` skips an
 output.
 """
-function _evaluate_tape!(residual, jacobian, tape, x, rows, targets, positions)
-    # A `DomainError` names the row where it arises.
-    current = 0
-    try
-        for row in rows
-            current = row
-            value = _forward!(tape, x, row)
-            _store_value!(residual, row, value - targets[row])
-            _store_gradient!(jacobian, tape, row, positions)
-        end
-    catch err
-        err isa DomainError || rethrow()
-        throw(DomainError(err.val, "Row $current: $(err.msg)"))
+function _evaluate_tape!(residual, jacobian, tape::_RowTape, x, rows, targets, positions)
+    nrows = length(rows)
+    nthreads = Threads.nthreads()
+    can_thread =
+        nrows >= 8192 &&
+        nthreads > 1 &&
+        isempty(tape.operators.registered_univariate_operators) &&
+        isempty(tape.operators.registered_multivariate_operators)
+    if !can_thread
+        _evaluate_tape_range!(
+            residual,
+            jacobian,
+            tape,
+            tape.work,
+            x,
+            rows,
+            1,
+            nrows,
+            targets,
+            positions,
+        )
+        return nothing
     end
+    nchunks = min(nthreads, cld(nrows, 4096))
+    errors = Vector{Union{Nothing, DomainError}}(nothing, nchunks)
+    tasks = Vector{Task}(undef, nchunks)
+    chunk_size = cld(nrows, nchunks)
+    for t in 1:nchunks
+        i1 = (t - 1) * chunk_size + 1
+        i2 = min(nrows, t * chunk_size)
+        tasks[t] = Threads.@spawn begin
+            local_work = _TapeWork(tape.longest, tape.widest, tape.max_row_cols)
+            try
+                _evaluate_tape_range!(
+                    residual,
+                    jacobian,
+                    tape,
+                    local_work,
+                    x,
+                    rows,
+                    i1,
+                    i2,
+                    targets,
+                    positions,
+                )
+            catch err
+                err isa DomainError || rethrow()
+                errors[t] = err
+            end
+        end
+    end
+    for t in 1:nchunks
+        wait(tasks[t])
+    end
+    for t in 1:nchunks
+        err = errors[t]
+        err === nothing || throw(err)
+    end
+    nothing
 end
 
 _store_value!(::Nothing, row, value) = nothing
-_store_value!(residual, row, value) = (residual[row] = value)
+@inline _store_value!(residual, row, value) = (@inbounds residual[row] = value; nothing)
 
-_store_gradient!(::Nothing, tape, row, positions) = nothing
-function _store_gradient!(jacobian, tape, row, positions)
-    _reverse!(tape, row)
-    entries = tape.column_starts[row]:(tape.column_starts[row + 1] - 1)
-    gradient = tape.gradient
-    foreach(k -> gradient[tape.columns[k]] = 0.0, entries)
-    offset = tape.starts[row] - 1
-    for k in tape.starts[row]:(tape.starts[row + 1] - 1)
-        node = tape.nodes[k]
-        node.type == _NODE_VARIABLE && (gradient[node.index] += tape.reverse[k - offset])
+function _store_gradient!(jacobian, tape::_RowTape, work::_TapeWork, row::Int, positions)
+    _reverse!(tape, work, row)
+    c1 = @inbounds tape.column_starts[row]
+    c2 = @inbounds tape.column_starts[row + 1] - 1
+    ncols = c2 - c1 + 1
+    ncols == 0 && return nothing
+    cols = tape.columns
+    row_grad = work.row_grad
+    @inbounds for i in 1:ncols
+        row_grad[i] = 0.0
     end
-    foreach(k -> nonzeros(jacobian)[positions[k]] = gradient[tape.columns[k]], entries)
+    s1 = @inbounds tape.starts[row]
+    s2 = @inbounds tape.starts[row + 1] - 1
+    offset = s1 - 1
+    nodes = tape.nodes
+    rev = work.reverse
+    @inbounds if ncols <= 16
+        for k in s1:s2
+            node = nodes[k]
+            node.type == _NODE_VARIABLE || continue
+            v = node.index
+            for i in 1:ncols
+                if cols[c1 + i - 1] == v
+                    row_grad[i] += rev[k - offset]
+                    break
+                end
+            end
+        end
+    else
+        for k in s1:s2
+            node = nodes[k]
+            node.type == _NODE_VARIABLE || continue
+            v = node.index
+            lo = 1
+            hi = ncols
+            while lo <= hi
+                mid = (lo + hi) >>> 1
+                cm = cols[c1 + mid - 1]
+                if cm == v
+                    row_grad[mid] += rev[k - offset]
+                    break
+                elseif cm < v
+                    lo = mid + 1
+                else
+                    hi = mid - 1
+                end
+            end
+        end
+    end
+    nzv = nonzeros(jacobian)
+    @inbounds for i in 1:ncols
+        nzv[positions[c1 + i - 1]] = row_grad[i]
+    end
+    nothing
+end
+
+"""
+Return the value of `row` at `x` without computing partial derivatives.
+"""
+function _forward_value!(tape::_RowTape, work::_TapeWork, x, row::Int)
+    s1 = @inbounds tape.starts[row]
+    s2 = @inbounds tape.starts[row + 1] - 1
+    offset = s1 - 1
+    nodes = tape.nodes
+    values = tape.values
+    cstarts = tape.child_starts
+    tchildren = tape.children
+    f = work.forward
+    @inbounds for k in s2:-1:s1
+        node = nodes[k]
+        c1 = cstarts[k]
+        c2 = cstarts[k + 1] - 1
+        f[k - offset] = if node.type == _NODE_VARIABLE
+            x[node.index]
+        elseif node.type == _NODE_VALUE
+            values[node.index]
+        elseif node.type == _NODE_CALL_MULTIVARIATE
+            _multivariate_value!(tape, work, node.index, c1, c2, offset)
+        elseif node.type == _NODE_CALL_UNIVARIATE
+            convert(
+                Float64,
+                MOI.Nonlinear.eval_univariate_function(
+                    tape.operators,
+                    node.index,
+                    f[tchildren[c1] - offset],
+                ),
+            )
+        elseif node.type == _NODE_COMPARISON
+            _comparison_value!(tape, work, node.index, c1, c2, offset)
+        else
+            @assert node.type == _NODE_LOGIC
+            _logic_value!(tape, work, node.index, c1, offset)
+        end
+    end
+    @inbounds f[1]
+end
+
+function _multivariate_value!(
+    tape::_RowTape,
+    work::_TapeWork,
+    id::Int,
+    c1::Int,
+    c2::Int,
+    offset::Int,
+)
+    f = work.forward
+    tchildren = tape.children
+    @inbounds if id == 1 # +
+        total = 0.0
+        for r in c1:c2
+            total += f[tchildren[r] - offset]
+        end
+        total
+    elseif id == 2 # -
+        f[tchildren[c1] - offset] - f[tchildren[c2] - offset]
+    elseif id == 3 # *
+        product = 1.0
+        for r in c1:c2
+            product *= f[tchildren[r] - offset]
+        end
+        product
+    elseif id == 4 # ^
+        base = f[tchildren[c1] - offset]
+        exponent = f[tchildren[c2] - offset]
+        exponent == 2 ? base * base : exponent == 1 ? base : NaNMath.pow(base, exponent)
+    elseif id == 5 # /
+        f[tchildren[c1] - offset] * (1.0 / f[tchildren[c2] - offset])
+    elseif id == 6 # ifelse
+        c = tchildren[c1] - offset
+        i = tchildren[c1 + 1] - offset
+        j = tchildren[c1 + 2] - offset
+        ifelse(f[c] == 1.0, f[i], f[j])
+    else
+        nargs = c2 - c1 + 1
+        arguments = view(work.arguments, 1:nargs)
+        for idx in 1:nargs
+            arguments[idx] = f[tchildren[c1 + idx - 1] - offset]
+        end
+        operator = tape.operators.multivariate_operators[id]
+        convert(
+            Float64,
+            MOI.Nonlinear.eval_multivariate_function(tape.operators, operator, arguments),
+        )
+    end
+end
+
+function _comparison_value!(
+    tape::_RowTape,
+    work::_TapeWork,
+    id::Int,
+    c1::Int,
+    c2::Int,
+    offset::Int,
+)
+    f = work.forward
+    tchildren = tape.children
+    operator = tape.operators.comparison_operators[id]
+    ok = true
+    @inbounds for r in c1:(c2 - 1)
+        a = f[tchildren[r] - offset]
+        b = f[tchildren[r + 1] - offset]
+        if !MOI.Nonlinear.eval_comparison_function(tape.operators, operator, a, b)
+            ok = false
+            break
+        end
+    end
+    Float64(ok)
+end
+
+function _logic_value!(tape::_RowTape, work::_TapeWork, id::Int, c1::Int, offset::Int)
+    f = work.forward
+    tchildren = tape.children
+    i = @inbounds tchildren[c1] - offset
+    j = @inbounds tchildren[c1 + 1] - offset
+    operator = tape.operators.logic_operators[id]
+    Float64(
+        MOI.Nonlinear.eval_logic_function(
+            tape.operators,
+            operator,
+            @inbounds(f[i]) == 1,
+            @inbounds(f[j]) == 1,
+        ),
+    )
 end
 
 """
@@ -290,136 +626,182 @@ Return the value of `row` at `x`, and store the derivative of each parent by eac
 child, as `MOI.Nonlinear.ReverseAD._forward_eval` does. The node type is a value,
 so the loop branches on it instead of dispatching.
 """
-function _forward!(tape, x, row)
-    offset = tape.starts[row] - 1
-    for k in (tape.starts[row + 1] - 1):-1:tape.starts[row]
-        node = tape.nodes[k]
-        children = tape.child_starts[k]:(tape.child_starts[k + 1] - 1)
-        tape.partials[k - offset] = 0.0
-        tape.forward[k - offset] = if node.type == _NODE_VARIABLE
+function _forward!(tape::_RowTape, work::_TapeWork, x, row::Int)
+    s1 = @inbounds tape.starts[row]
+    s2 = @inbounds tape.starts[row + 1] - 1
+    offset = s1 - 1
+    nodes = tape.nodes
+    values = tape.values
+    cstarts = tape.child_starts
+    tchildren = tape.children
+    f = work.forward
+    p = work.partials
+    @inbounds for k in s2:-1:s1
+        node = nodes[k]
+        c1 = cstarts[k]
+        c2 = cstarts[k + 1] - 1
+        p[k - offset] = 0.0
+        f[k - offset] = if node.type == _NODE_VARIABLE
             x[node.index]
         elseif node.type == _NODE_VALUE
-            tape.values[node.index]
+            values[node.index]
         elseif node.type == _NODE_CALL_MULTIVARIATE
-            _multivariate!(tape, node.index, children, offset)
+            _multivariate!(tape, work, node.index, c1, c2, offset)
         elseif node.type == _NODE_CALL_UNIVARIATE
-            _univariate!(tape, node.index, tape.children[first(children)] - offset)
+            _univariate!(tape, work, node.index, tchildren[c1] - offset)
         elseif node.type == _NODE_COMPARISON
-            _comparison!(tape, node.index, children, offset)
+            _comparison!(tape, work, node.index, c1, c2, offset)
         else
             @assert node.type == _NODE_LOGIC
-            _logic!(tape, node.index, children, offset)
+            _logic!(tape, work, node.index, c1, offset)
         end
     end
-    tape.forward[1]
+    @inbounds f[1]
 end
 
-function _univariate!(tape, id, i)
+function _univariate!(tape::_RowTape, work::_TapeWork, id::Int, i::Int)
     value, derivative = MOI.Nonlinear.eval_univariate_function_and_gradient(
         tape.operators,
         id,
-        tape.forward[i],
+        @inbounds(work.forward[i]),
     )
-    tape.partials[i] = derivative
+    @inbounds work.partials[i] = derivative
     convert(Float64, value)
 end
 
-"The operator `id` on `children`, whose nodes count from `offset`."
-function _multivariate!(tape, id, children, offset)
-    f, p = tape.forward, tape.partials
-    child(r) = tape.children[r] - offset
-    if id == 1 # +
+"The operator `id` on children `c1:c2`, whose nodes count from `offset`."
+function _multivariate!(
+    tape::_RowTape,
+    work::_TapeWork,
+    id::Int,
+    c1::Int,
+    c2::Int,
+    offset::Int,
+)
+    f, p = work.forward, work.partials
+    tchildren = tape.children
+    @inbounds if id == 1 # +
         total = 0.0
-        for r in children
-            p[child(r)] = 1.0
-            total += f[child(r)]
+        for r in c1:c2
+            idx = tchildren[r] - offset
+            p[idx] = 1.0
+            total += f[idx]
         end
         total
     elseif id == 2 # -
-        @assert length(children) == 2
-        i, j = child(first(children)), child(last(children))
+        i, j = tchildren[c1] - offset, tchildren[c2] - offset
         p[i], p[j] = 1.0, -1.0
         f[i] - f[j]
     elseif id == 3 # *
         product = 1.0
-        for r in children
-            product *= f[child(r)]
+        for r in c1:c2
+            product *= f[tchildren[r] - offset]
         end
-        # As in MOI, the product divided by a factor gives the other factors only
-        # for three or more nonzero factors. A closure here would box `product`.
-        multiply = product == 0.0 || length(children) <= 2
-        for r in children
-            p[child(r)] =
-                multiply ? _other_factors(f, children, r, child) : product / f[child(r)]
+        nargs = c2 - c1 + 1
+        if nargs == 1
+            p[tchildren[c1] - offset] = 1.0
+        elseif nargs == 2
+            i = tchildren[c1] - offset
+            j = tchildren[c2] - offset
+            p[i] = f[j]
+            p[j] = f[i]
+        elseif product == 0.0
+            for r in c1:c2
+                others = 1.0
+                for s in c1:c2
+                    s == r || (others *= f[tchildren[s] - offset])
+                end
+                p[tchildren[r] - offset] = others
+            end
+        else
+            for r in c1:c2
+                idx = tchildren[r] - offset
+                p[idx] = product / f[idx]
+            end
         end
         product
     elseif id == 4 # ^
-        @assert length(children) == 2
-        i, j = child(first(children)), child(last(children))
+        c_base = tchildren[c1]
+        c_exp = tchildren[c2]
+        i, j = c_base - offset, c_exp - offset
         base, exponent = f[i], f[j]
-        value, p[i] =
-            exponent == 2 ? (base * base, 2 * base) :
+        value, pi =
+            exponent == 2 ? (base * base, 2.0 * base) :
             exponent == 1 ? (base, 1.0) :
-            (NaNMath.pow(base, exponent), exponent * NaNMath.pow(base, exponent - 1))
-        p[j] = value * NaNMath.log(base)
+            (NaNMath.pow(base, exponent), exponent * NaNMath.pow(base, exponent - 1.0))
+        p[i] = pi
+        # Constant exponent nodes always get reverse = 0.0, so skip NaNMath.log(base).
+        if tape.nodes[c_exp].type != _NODE_VALUE
+            p[j] = value * NaNMath.log(base)
+        end
         value
     elseif id == 5 # /
-        @assert length(children) == 2
-        i, j = child(first(children)), child(last(children))
-        numerator, inverse = f[i], 1 / f[j]
+        i, j = tchildren[c1] - offset, tchildren[c2] - offset
+        numerator, inverse = f[i], 1.0 / f[j]
         p[i], p[j] = inverse, -numerator * inverse * inverse
         numerator * inverse
     elseif id == 6 # ifelse
-        @assert length(children) == 3
-        c, i, j = child.(first(children) .+ (0, 1, 2))
-        condition = f[c] == 1
-        p[i], p[j] = condition, !condition
+        c = tchildren[c1] - offset
+        i = tchildren[c1 + 1] - offset
+        j = tchildren[c1 + 2] - offset
+        condition = f[c] == 1.0
+        p[i], p[j] = Float64(condition), Float64(!condition)
         ifelse(condition, f[i], f[j])
     else
-        _registered_multivariate!(tape, id, child.(children))
+        _registered_multivariate!(tape, work, id, c1, c2, offset)
     end
 end
 
-function _other_factors(f, children, r, child)
-    others = 1.0
-    for s in children
-        s == r || (others *= f[child(s)])
+function _registered_multivariate!(
+    tape::_RowTape,
+    work::_TapeWork,
+    id::Int,
+    c1::Int,
+    c2::Int,
+    offset::Int,
+)
+    nargs = c2 - c1 + 1
+    arguments = view(work.arguments, 1:nargs)
+    gradient = view(work.argument_gradient, 1:nargs)
+    tchildren = tape.children
+    f = work.forward
+    p = work.partials
+    @inbounds for idx in 1:nargs
+        arguments[idx] = f[tchildren[c1 + idx - 1] - offset]
+        gradient[idx] = 0.0
     end
-    others
-end
-
-function _registered_multivariate!(tape, id, nodes)
-    arguments = view(tape.arguments, eachindex(nodes))
-    gradient = view(tape.argument_gradient, eachindex(nodes))
-    arguments .= view(tape.forward, nodes)
-    gradient .= 0.0
     operator = tape.operators.multivariate_operators[id]
     value = MOI.Nonlinear.eval_multivariate_function(tape.operators, operator, arguments)
     MOI.Nonlinear.eval_multivariate_gradient(tape.operators, operator, gradient, arguments)
-    tape.partials[nodes] = gradient
+    @inbounds for idx in 1:nargs
+        p[tchildren[c1 + idx - 1] - offset] = gradient[idx]
+    end
     convert(Float64, value)
 end
 
-function _comparison!(tape, id, children, offset)
-    nodes = tape.children[children] .- offset
-    operator = tape.operators.comparison_operators[id]
-    tape.partials[nodes] .= 0.0
-    f = tape.forward
-    comparisons = (
-        MOI.Nonlinear.eval_comparison_function(tape.operators, operator, f[i], f[j]) for
-        (i, j) in zip(nodes[1:(end - 1)], nodes[2:end])
-    )
-    Float64(all(comparisons))
+function _comparison!(
+    tape::_RowTape,
+    work::_TapeWork,
+    id::Int,
+    c1::Int,
+    c2::Int,
+    offset::Int,
+)
+    tchildren = tape.children
+    p = work.partials
+    @inbounds for r in c1:c2
+        p[tchildren[r] - offset] = 0.0
+    end
+    _comparison_value!(tape, work, id, c1, c2, offset)
 end
 
-function _logic!(tape, id, children, offset)
-    i, j = tape.children[children[1:2]] .- offset
-    tape.partials[i] = tape.partials[j] = 0.0
-    operator = tape.operators.logic_operators[id]
-    f = tape.forward
-    Float64(
-        MOI.Nonlinear.eval_logic_function(tape.operators, operator, f[i] == 1, f[j] == 1),
-    )
+function _logic!(tape::_RowTape, work::_TapeWork, id::Int, c1::Int, offset::Int)
+    tchildren = tape.children
+    @inbounds begin
+        work.partials[tchildren[c1] - offset] = 0.0
+        work.partials[tchildren[c1 + 1] - offset] = 0.0
+    end
+    _logic_value!(tape, work, id, c1, offset)
 end
 
 """
@@ -427,16 +809,23 @@ Store the derivative of `row` by each of its nodes, as
 `MOI.Nonlinear.ReverseAD._reverse_eval` does. A value, comparison or logic node
 gets zero, as MOI's evaluator keeps from its start.
 """
-function _reverse!(tape, row)
-    offset = tape.starts[row] - 1
-    tape.reverse[1] = 1.0
-    for k in (tape.starts[row] + 1):(tape.starts[row + 1] - 1)
-        node = tape.nodes[k]
-        parent, partial = tape.reverse[node.parent - offset], tape.partials[k - offset]
-        tape.reverse[k - offset] =
+function _reverse!(tape::_RowTape, work::_TapeWork, row::Int)
+    s1 = @inbounds tape.starts[row]
+    s2 = @inbounds tape.starts[row + 1] - 1
+    offset = s1 - 1
+    nodes = tape.nodes
+    rev = work.reverse
+    partials = work.partials
+    @inbounds rev[1] = 1.0
+    @inbounds for k in (s1 + 1):s2
+        node = nodes[k]
+        parent = rev[node.parent - offset]
+        partial = partials[k - offset]
+        rev[k - offset] =
             node.type == _NODE_VALUE ||
             node.type == _NODE_COMPARISON ||
             node.type == _NODE_LOGIC ? 0.0 :
             ifelse(parent == 0.0 && !isfinite(partial), parent, parent * partial)
     end
+    nothing
 end
