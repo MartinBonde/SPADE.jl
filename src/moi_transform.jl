@@ -118,19 +118,34 @@ function _transform_moi_model(model)
     # MOI parses each row onto one tape. A model with an objective also keeps the
     # rows for the Hessian products of MOI's evaluator. Slack variables follow the
     # variables of the model, with the next indices.
+    constraint_types = MOI.get(model, MOI.ListOfConstraintTypesPresent())
+    est_rows = 0
+    for (F, S) in constraint_types
+        F === MOI.VariableIndex && continue
+        est_rows += MOI.get(model, MOI.NumberOfConstraints{F, S}())
+    end
+    tape_expr = MOI.Nonlinear.Expression()
+    sizehint!(tape_expr.nodes, 6 * est_rows)
+    sizehint!(tape_expr.values, 2 * est_rows)
+    row_starts_init = Int[]
+    sizehint!(row_starts_init, est_rows)
+    row_targets_init = Float64[]
+    sizehint!(row_targets_init, est_rows)
+    row_indices_init = Dict{MOI.ConstraintIndex, Int}()
+    sizehint!(row_indices_init, est_rows)
     rows = (;
         nonlinear,
-        tape = MOI.Nonlinear.Expression(),
-        starts = Int[],
-        targets = Float64[],
+        tape = tape_expr,
+        starts = row_starts_init,
+        targets = row_targets_init,
         equations = sense == MOI.FEASIBILITY_SENSE ? nothing :
                     MOI.ScalarNonlinearFunction[],
-        indices = Dict{MOI.ConstraintIndex, Int}(),
+        indices = row_indices_init,
         slacks = MOI.VariableIndex[],
         slack_rows = Int[],
         first_slack = maximum(variable -> variable.value, variables; init = 0) + 1,
     )
-    for (F, S) in MOI.get(model, MOI.ListOfConstraintTypesPresent())
+    for (F, S) in constraint_types
         foreach(MOI.get(model, MOI.ListOfConstraintIndices{F, S}())) do index
             f = MOI.get(model, MOI.ConstraintFunction(), index)
             set = MOI.get(model, MOI.ConstraintSet(), index)
@@ -163,22 +178,38 @@ function _transform_moi_model(model)
     )
     free_positions = zeros(Int, length(physical))
     free_positions[free] = eachindex(free)
-    # The tape holds the sorted columns of each row, which is the transpose of the
-    # Jacobian structure. Each entry of `order` holds its position on the tape.
-    order = copy(
-        transpose(
-            SparseMatrixCSC(
-                length(free),
-                length(targets),
-                tape.column_starts,
-                free_positions[tape.columns],
-                collect(eachindex(tape.columns)),
-            ),
-        ),
-    )
-    positions = invperm(nonzeros(order))
-    nonlinear_entries =
-        isempty(tape.nonlinear) ? BitVector() : tape.nonlinear[nonzeros(order)]
+    # Single-pass O(nnz) counting-sort CSC construction of `order` and `positions`
+    # directly from the row-major `tape.columns` / `tape.column_starts`.
+    n_free = length(free)
+    n_rows = length(targets)
+    n_nz = length(tape.columns)
+    counts = zeros(Int, n_free)
+    t_cols = tape.columns
+    @inbounds for k in 1:n_nz
+        counts[free_positions[t_cols[k]]] += 1
+    end
+    colptr = Vector{Int}(undef, n_free + 1)
+    colptr[1] = 1
+    @inbounds for j in 1:n_free
+        colptr[j + 1] = colptr[j] + counts[j]
+    end
+    next_pos = copy(colptr)
+    rowval = Vector{Int}(undef, n_nz)
+    order_nz = Vector{Int}(undef, n_nz)
+    positions = Vector{Int}(undef, n_nz)
+    cstarts = tape.column_starts
+    @inbounds for r in 1:n_rows
+        for k in cstarts[r]:(cstarts[r + 1] - 1)
+            j = free_positions[t_cols[k]]
+            dst = next_pos[j]
+            next_pos[j] = dst + 1
+            rowval[dst] = r
+            order_nz[dst] = k
+            positions[k] = dst
+        end
+    end
+    order = SparseMatrixCSC(n_rows, n_free, colptr, rowval, order_nz)
+    nonlinear_entries = isempty(tape.nonlinear) ? BitVector() : tape.nonlinear[order_nz]
     residual! = function (output, x)
         _evaluate_tape!(output, nothing, tape, x, eachindex(targets), targets, positions)
         nothing

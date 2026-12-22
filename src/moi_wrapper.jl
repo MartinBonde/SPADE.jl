@@ -55,6 +55,7 @@ function MOI.get(opt::Optimizer, ::MOI.RawStatusString)
     opt.result === nothing ? "not called" :
     "$(opt.result.termination): $(opt.result.message)"
 end
+include_dependency(joinpath(@__DIR__, "..", "Project.toml"))
 const _SOLVER_VERSION = string(pkgversion(@__MODULE__))
 
 MOI.get(::Optimizer, ::MOI.SolverName) = "SPADE"
