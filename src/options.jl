@@ -49,9 +49,21 @@ Base.@kwdef struct SolveOptions
 end
 
 "Return `options` with the given fields replaced."
-function _replace(options::SolveOptions; changes...)
-    SolveOptions(;
-        (name => getfield(options, name) for name in fieldnames(SolveOptions))...,
-        changes...,
+function _replace(
+    options::SolveOptions;
+    abstol = options.abstol,
+    maxiters = options.maxiters,
+    verbose = options.verbose,
+    time_limit_seconds = options.time_limit_seconds,
+    memory_limit_bytes = options.memory_limit_bytes,
+    optimality_tolerance = options.optimality_tolerance,
+)
+    SolveOptions(
+        abstol,
+        maxiters,
+        verbose,
+        time_limit_seconds,
+        memory_limit_bytes,
+        optimality_tolerance,
     )
 end
